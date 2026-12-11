@@ -8,7 +8,9 @@ PERFORMANCE: 240 Гц + план Ultimate Performance  + следующий пр
 """
 import ctypes
 import math
+import os
 import subprocess
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -21,18 +23,39 @@ ECO_HZ = 60
 PERF_HZ = 240
 GUID_SAVER = "a1841308-3541-4fab-bc81-f71556f20b4a"
 GUID_ULTIMATE = "e9a42b02-d5df-448d-aa00-03f14749eb61"
-# Горячая клавиша "Next profile" из настроек NV UV Play: Ctrl + Left Alt + Page Down
-# В Play должны быть заняты ровно 2 слота (обычный и eco), тогда Next просто переключает их.
-VK_CTRL, VK_LALT, VK_NEXT = 0x11, 0xA4, 0x22
 PLAY_EXE = "NV-UV-Play.exe"
 PLAY_TITLE_RE = r"UV.*Play"  # заголовок главного окна
 PLAY_SKIP_RE = r"GDI|Hidden|\.NET|SystemResource|MediaContext|Broadcast"
-ECO_BUTTON_RE = r"Slot 1"
-STOCK_BUTTON_RE = r"Restore default"
+PLAY_PATH = r""  # необязательно, обычно пусто: путь к Play находится сам (если вписываете, то только в r"...")
+ECO_PROFILE_SLOT = 1  # слот, в котором лежит eco-профиль
 # --------------------------------------------
 
 user32 = ctypes.windll.user32
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
+
+
+DEBUG_STATE = {"on": "--debug" in sys.argv}  # по умолчанию ничего не пишется на диск; включается в меню трея
+if getattr(sys, "frozen", False):
+    _LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), "EcoToggle")
+else:
+    _LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+DEBUG_LOG = os.path.join(_LOG_DIR, "debug.log")
+
+
+def dbg(*parts):
+    if not DEBUG_STATE["on"]:
+        return
+    line = time.strftime("%H:%M:%S ") + " ".join(str(p) for p in parts)
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    try:
+        os.makedirs(_LOG_DIR, exist_ok=True)
+        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 class DEVMODEW(ctypes.Structure):
@@ -157,16 +180,6 @@ def set_power(eco):
     return (guid, _powercfg("/setactive", guid)[0]) if guid else "план не найден"
 
 
-def press_next_profile():
-    keys = [(VK_CTRL, 0), (VK_LALT, 0), (VK_NEXT, 1)]  # 1 = extended key
-    for vk, ext in keys:
-        user32.keybd_event(vk, 0, ext, 0)
-        time.sleep(0.03)
-    for vk, ext in reversed(keys):
-        user32.keybd_event(vk, 0, ext | 2, 0)
-        time.sleep(0.03)
-
-
 def _title(h):
     n = user32.GetWindowTextLengthW(h)
     buf = ctypes.create_unicode_buffer(n + 1)
@@ -174,82 +187,107 @@ def _title(h):
     return buf.value
 
 
-def _pid_of(hwnd):
-    p = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-    return p.value
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32.OpenProcess.restype = wintypes.HANDLE
+_k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_PATH_CACHE = os.path.join(os.environ.get("LOCALAPPDATA", "."), "EcoToggle", "play_path.txt")
 
 
-def _play_hwnds(pid):
-    """Только главное окно Play (по заголовку), без служебных окон процесса."""
+def _exe_of_pid(pid):
+    h = _k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        buf, n = ctypes.create_unicode_buffer(2048), wintypes.DWORD(2048)
+        return buf.value if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else None
+    finally:
+        _k32.CloseHandle(h)
+
+
+def _exe_by_window():
+    """Главное окно Play существует и в трее, по нему находим процесс и путь к exe."""
     import re
     found = []
 
     def cb(h, _):
         t = _title(h)
-        if _pid_of(h) == pid and re.search(PLAY_TITLE_RE, t) and not re.search(PLAY_SKIP_RE, t):
-            found.append(h)
-        return True
+        if re.search(PLAY_TITLE_RE, t) and not re.search(PLAY_SKIP_RE, t):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            p = _exe_of_pid(pid.value)
+            if p and p.lower().endswith(PLAY_EXE.lower()):
+                found.append(p)
+        return not found
 
     user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(cb), 0)
-    return found
+    return found[0] if found else None
 
 
-def _play_buttons(hwnds):
-    from pywinauto import Desktop
-    for h in hwnds:
-        w = Desktop(backend="uia").window(handle=h).wrapper_object()
-        yield from w.descendants(control_type="Button")
+def _exe_by_powershell():
+    """Запасной способ: WMI отдаёт путь даже для процессов с повышенными правами."""
+    cmd = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+           f"(Get-CimInstance Win32_Process -Filter \"Name='{PLAY_EXE}'\" | Select-Object -First 1).ExecutablePath")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                       creationflags=NOWIN, capture_output=True, timeout=20)
+    return r.stdout.decode("utf-8", "ignore").strip() or None
 
 
-def click_play_button(regex):
-    """Нажимает кнопку в окне Play. Если окно спрятано в трей, на миг показывает его
-    (свёрнутым или за краем экрана), нажимает и прячет обратно."""
+def _exe_from_autorun():
+    """Если у Play включён автозапуск Windows, путь лежит в реестре."""
     import re
-    from pywinauto import Application
-    app = Application(backend="uia").connect(path=PLAY_EXE, timeout=3)
-    hw = _play_hwnds(app.process)
-    hidden = [h for h in hw if not user32.IsWindowVisible(h)]
-    seen = []
+    import winreg
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+                for i in range(winreg.QueryInfoKey(k)[1]):
+                    data = str(winreg.EnumValue(k, i)[1])
+                    m = re.search(r'([A-Za-z]:\\[^"]*?' + re.escape(PLAY_EXE) + ")", data, re.I)
+                    if m:
+                        return m.group(1)
+        except OSError:
+            pass
+    return None
 
-    def try_click():
-        for _ in range(5):
-            seen.clear()
-            for b in _play_buttons(hw):
-                t = b.window_text() or ""
-                seen.append(t)
-                if re.search(regex, t, re.I):
-                    b.invoke()
-                    return True
-            time.sleep(0.3)
-        return False
 
-    rects = {}
-    ok = try_click() if not hidden else False
-    if hidden and not ok:  # способ 1: показать свёрнутым без фокуса
-        for h in hidden:
-            user32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE
-        ok = try_click()
-    if hidden and not ok:  # способ 2: показать за пределами экрана
-        for h in hidden:
-            r = wintypes.RECT()
-            user32.GetWindowRect(h, ctypes.byref(r))
-            rects[h] = (r.left, r.top)
-            user32.SetWindowPos(h, 0, -32000, -32000, 0, 0, 0x15)  # NOSIZE|NOZORDER|NOACTIVATE
-            user32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
-        ok = try_click()
-    if hidden and not ok:  # способ 3: показать обычным окном на секунду
-        for h in hidden:
-            if h in rects:
-                user32.SetWindowPos(h, 0, *rects[h], 0, 0, 0x15)
-            user32.ShowWindow(h, 9)  # SW_RESTORE
-        ok = try_click()
-    time.sleep(0.2)
-    for h in hidden:
-        user32.ShowWindow(h, 0)  # SW_HIDE, обратно в трей
-        if h in rects:
-            user32.SetWindowPos(h, 0, *rects[h], 0, 0, 0x15)
-    return f"clicked={ok} окон={len(hw)} скрытых={len(hidden)} заголовки={[_title(h) for h in hw]} кнопки={seen[:12]}"
+def _find_play_exe():
+    """Путь к NV-UV-Play.exe без ручной настройки: окно, запомненный путь, PLAY_PATH, WMI, автозапуск."""
+    def cached():
+        try:
+            with open(_PATH_CACHE, encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    for name, fn in (("окно", _exe_by_window), ("запомненный путь", cached), ("PLAY_PATH", lambda: PLAY_PATH),
+                     ("WMI", _exe_by_powershell), ("автозапуск", _exe_from_autorun)):
+        try:
+            p = fn()
+        except Exception as e:
+            dbg("  поиск Play:", name, "ошибка", repr(e))
+            continue
+        ok = bool(p) and os.path.isfile(p)
+        dbg("  поиск Play:", name, "->", p if ok else "не найден")
+        if ok:
+            try:  # запомнить: в следующий раз Play может быть закрыт
+                os.makedirs(os.path.dirname(_PATH_CACHE), exist_ok=True)
+                with open(_PATH_CACHE, "w", encoding="utf-8") as f:
+                    f.write(p)
+            except OSError:
+                pass
+            return p
+    return None
+
+
+def play_command(*args):
+    """Команда для работающего Play (он остаётся в трее): --profile N или --restore-default."""
+    exe = _find_play_exe()
+    if not exe:
+        return "Play не найден: запустите NV-UV-Play один раз, дальше путь запомнится сам"
+    r = subprocess.run([exe, *args], cwd=os.path.dirname(exe), creationflags=NOWIN,
+                       capture_output=True, timeout=15)
+    return f"{' '.join(args)} -> код {r.returncode}"
 
 
 def _leaf(a, b, w):
@@ -280,15 +318,9 @@ def make_icon(eco):
     return img.resize((64, 64), Image.LANCZOS)
 
 
-if "--dump" in __import__("sys").argv:  # показать названия всех кнопок в окне Play
-    from pywinauto import Application
-    _app = Application(backend="uia").connect(path=PLAY_EXE)
-    for b in _play_buttons(_play_hwnds(_app.process)):
-        print(repr(b.window_text()))
-    raise SystemExit
-
 _mutex = ctypes.WinDLL("kernel32", use_last_error=True).CreateMutexW(None, False, "EcoToggleSingleInstance")
 if ctypes.get_last_error() == 183:  # уже запущена
+    dbg("EXIT: another copy is already running (close it from the tray first)")
     raise SystemExit
 
 state = {"eco": current_hz() <= ECO_HZ}
@@ -302,9 +334,10 @@ def refresh(icon):
 
 def step(name, fn):
     try:
-        fn()
+        dbg(name, "ok", fn())
     except Exception:
-        pass  # логирование отключено: ошибка одного шага не мешает остальным
+        import traceback
+        dbg(name, "ERROR", traceback.format_exc())  # ошибка одного шага не мешает остальным
 
 
 def toggle(icon, item=None):
@@ -313,12 +346,18 @@ def toggle(icon, item=None):
     try:
         state["eco"] = not state["eco"]
         eco = state["eco"]
+        dbg("toggle ->", "ECO" if eco else "PERFORMANCE")
         step("power", lambda: set_power(eco))
-        step("play", lambda: click_play_button(ECO_BUTTON_RE if eco else STOCK_BUTTON_RE))
+        step("play", lambda: play_command("--profile", str(ECO_PROFILE_SLOT)) if eco else play_command("--restore-default"))
         step("hz", lambda: set_hz(ECO_HZ if eco else PERF_HZ))
         refresh(icon)
     finally:
         busy.release()
+
+
+def toggle_debug(icon, item):
+    DEBUG_STATE["on"] = not DEBUG_STATE["on"]
+    dbg("журнал отладки включён, файл:", DEBUG_LOG)
 
 
 def quit_app(icon, item):
@@ -327,8 +366,10 @@ def quit_app(icon, item):
 
 menu = pystray.Menu(
     pystray.MenuItem("Переключить", toggle, default=True),  # левый клик
+    pystray.MenuItem("Журнал отладки", toggle_debug, checked=lambda item: DEBUG_STATE["on"]),
     pystray.MenuItem("Выход", quit_app),
 )
 tray = pystray.Icon("eco_toggle", make_icon(state["eco"]), "Eco Toggle", menu)
 refresh(tray)
+dbg("started, log:", DEBUG_LOG)
 tray.run()
